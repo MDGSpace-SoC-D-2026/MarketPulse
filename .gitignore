@@ -1,0 +1,10 @@
+# Compiled executables
+*.exe
+*.out
+*.o
+
+# Raw LOBSTER CSVs (too large for GitHub)
+data/*.csv
+
+# Local VS Code settings
+.vscode/
