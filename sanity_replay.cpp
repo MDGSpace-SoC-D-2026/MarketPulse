@@ -18,7 +18,7 @@ constexpr int64_t DUMMY_BID_PRICE = -9999999999LL;
 // LOBSTER stores prices as (USD * 10,000) so everything stays an exact integer.
 // Example: $223.81 is stored as 2238100. We only divide by 10,000 when printing.
 constexpr double TICKS_PER_USD = 10000.0;
-constexpr double USD_TO_INR    = 84.5; // Adjust to match the FX rate from Steps 1-2
+constexpr double USD_TO_INR    = 92.84; // Adjust to match the FX rate from Steps 1-2
 
 // ---------------- DATA STRUCTURES ----------------
 
