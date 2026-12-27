@@ -1,0 +1,350 @@
+#include <algorithm> // std::min, std::max
+#include <array>     // Fixed-size arrays (faster & lighter than std::vector when size is known)
+#include <chrono>    // High-precision time (nanoseconds) and stopwatch timing
+#include <cstdint>   // Exact-width integer types like int64_t and uint64_t
+#include <cstdlib>   // std::strtoll (fast C-style string-to-integer conversion)
+#include <fstream>   // std::ifstream for reading files from disk
+#include <iomanip>   // std::fixed, std::setprecision for clean decimal printing
+#include <iostream>  // std::cout, std::cerr
+#include <limits>    // std::numeric_limits (used to initialize min_spread to infinity)
+#include <string>    // std::string, std::getline
+
+// ---------------- CONSTANTS ----------------
+// LOBSTER uses these fake extreme numbers when an order book level is empty.
+// We MUST check for them so they never corrupt our spread or mid-price math.
+constexpr int64_t DUMMY_ASK_PRICE =  9999999999LL;
+constexpr int64_t DUMMY_BID_PRICE = -9999999999LL;
+
+// LOBSTER stores prices as (USD * 10,000) so everything stays an exact integer.
+// Example: $223.81 is stored as 2238100. We only divide by 10,000 when printing.
+constexpr double TICKS_PER_USD = 10000.0;
+constexpr double USD_TO_INR    = 84.5; // Adjust to match the FX rate from Steps 1-2
+
+// ---------------- DATA STRUCTURES ----------------
+
+// Represents ONE price level (e.g., Ask Level 1: price = 2239500, size = 100 shares)
+struct PriceLevel {
+    int64_t price = 0; // Stored in integer ticks (avoiding float rounding errors)
+    int64_t size  = 0; // Number of shares available at this price
+
+    // Helper function: returns true only if this slot holds real shares
+    bool is_valid() const {
+        return size > 0 && price != DUMMY_ASK_PRICE && price != DUMMY_BID_PRICE;
+    }
+};
+
+// Represents ONE row of orderbook_5.csv (the top 5 Sell prices and top 5 Buy prices)
+// Using std::array<PriceLevel, 5> keeps all 5 levels packed tightly in memory on the stack.
+struct OrderBookSnapshot {
+    std::array<PriceLevel, 5> asks; // asks[0] = Best (lowest) Ask, asks[4] = 5th Ask
+    std::array<PriceLevel, 5> bids; // bids[0] = Best (highest) Bid, bids[4] = 5th Bid
+};
+
+// Represents ONE row of message_5.csv (a single exchange event)
+struct Message {
+    std::chrono::nanoseconds timestamp{0}; // Time since midnight in exact integer nanoseconds
+    int64_t event_type = 0; // 1=New, 2=PartialCancel, 3=Delete, 4=VisTrade, 5=HidTrade, 6=Cross, 7=Halt
+    int64_t order_id   = 0; // Unique NASDAQ ID for the order
+    int64_t size       = 0; // Share count involved in this event
+    int64_t price      = 0; // Price in LOBSTER ticks
+    int64_t direction  = 0; // +1 = Buy limit order, -1 = Sell limit order
+};
+
+// Holds all the counters and totals we collect across the full trading day.
+// Everything starts at 0 (except min_spread_ticks, which starts at the largest possible int64).
+struct DayStats {
+    uint64_t total_ticks         = 0;
+    uint64_t parse_errors        = 0;
+    uint64_t backward_timestamps = 0; // Should be 0 (time should never go backward)
+    uint64_t empty_bbo_ticks     = 0; // Ticks where Best Bid or Best Ask was empty
+    uint64_t crossed_book_ticks  = 0; // Ticks where Best Bid >= Best Ask (abnormal)
+    uint64_t valid_bbo_ticks     = 0; // Clean ticks used for average spread/depth
+
+    // Array of 8 counters so we can index directly by event_type (1 through 7).
+    // Index 0 is unused. The "{}" initializes all 8 slots to 0.
+    std::array<uint64_t, 8> event_counts{};
+    uint64_t visible_trade_volume = 0; // Total shares traded in Type 4 events
+    uint64_t hidden_trade_volume  = 0; // Total shares traded in Type 5 events
+
+    // Checks if every new Type 1 order gets a strictly bigger order_id than the last one.
+    // If non_monotonic_type1_ids == 0, our fast `my_cutoff_id` queue rule is 100% safe!
+    int64_t  max_type1_order_id      = -1;
+    uint64_t non_monotonic_type1_ids = 0;
+
+    // Running sums used to calculate averages at the end of the day
+    double   spread_ticks_sum = 0.0;
+    int64_t  min_spread_ticks = std::numeric_limits<int64_t>::max();
+    int64_t  max_spread_ticks = 0;
+
+    uint64_t l1_bid_size_sum   = 0;
+    uint64_t l1_ask_size_sum   = 0;
+    uint64_t top5_bid_size_sum = 0;
+    uint64_t top5_ask_size_sum = 0;
+};
+
+// ---------------- PARSING HELPERS ----------------
+
+// Converts a LOBSTER timestamp string like "34200.189607670" into exact integer nanoseconds.
+// Why NOT use std::stod (double)? Because doubles lose precision around 15-17 digits,
+// which can silently corrupt nanosecond timestamps.
+std::chrono::nanoseconds parse_timestamp_ns(const std::string& s) {
+    // Find the decimal point separating whole seconds from fractional seconds
+    size_t dot = s.find('.');
+
+    // Grab everything before the dot and convert to int64_t (e.g., "34200" -> 34200)
+    int64_t sec = std::stoll(s.substr(0, dot));
+    int64_t frac_ns = 0;
+
+    // If there IS a decimal point, convert the fractional part to nanoseconds (9 digits)
+    if (dot != std::string::npos) {
+        std::string frac = s.substr(dot + 1); // Everything after '.'
+
+        // Strip any trailing whitespace or Windows '\r' characters just in case
+        while (!frac.empty() && (frac.back() < '0' || frac.back() > '9')) {
+            frac.pop_back();
+        }
+
+        // Nanoseconds need exactly 9 digits after the decimal point:
+        // - If longer than 9 digits, trim the extra digits.
+        // - If shorter (e.g., ".189" = 0.189 sec), pad with zeros -> "189000000" ns.
+        if (frac.size() > 9) frac.resize(9);
+        while (frac.size() < 9) frac.push_back('0');
+
+        frac_ns = std::stoll(frac);
+    }
+
+    // 1 second = 1,000,000,000 nanoseconds (the single quotes just make big numbers readable)
+    return std::chrono::nanoseconds(sec * 1'000'000'000LL + frac_ns);
+}
+
+// Reads ONE integer from a comma-separated C-string and advances the pointer `p` past the comma.
+// Notice `const char*& p`: the `&` means we pass the pointer BY REFERENCE, so moving `p`
+// inside this function also moves the caller's pointer to the start of the next column!
+// This is much faster than std::stringstream when parsing 500,000+ rows.
+bool parse_int64_field(const char*& p, int64_t& out) {
+    if (*p == '\0') return false; // Hit end of string unexpectedly
+
+    char* end = nullptr;
+    // std::strtoll reads a base-10 integer starting at `p`, and sets `end` to the first
+    // character right after the number (which should be ',' or '\0').
+    out = std::strtoll(p, &end, 10);
+
+    // If `end` didn't move, there wasn't a valid number at `p`
+    if (end == p) return false;
+
+    // If we stopped on a comma, step 1 character forward so `p` points to the next field
+    if (*end == ',') ++end;
+    p = end;
+    return true;
+}
+
+// Parses a full row of message_5.csv:
+// Format: Time,Type,OrderID,Size,Price,Direction
+bool parse_message_line(const std::string& line, Message& msg) {
+    // 1. Find the first comma to isolate the timestamp string
+    size_t comma = line.find(',');
+    if (comma == std::string::npos) return false;
+
+    // 2. Parse the timestamp before the first comma
+    msg.timestamp = parse_timestamp_ns(line.substr(0, comma));
+
+    // 3. Point `p` to the character right after the first comma, then read the 5 integer columns
+    const char* p = line.c_str() + comma + 1;
+
+    return parse_int64_field(p, msg.event_type) &&
+           parse_int64_field(p, msg.order_id)   &&
+           parse_int64_field(p, msg.size)       &&
+           parse_int64_field(p, msg.price)      &&
+           parse_int64_field(p, msg.direction);
+}
+
+// Parses a full row of orderbook_5.csv:
+// Format repeats 5 times: AskPrice_i, AskSize_i, BidPrice_i, BidSize_i (20 integers total)
+bool parse_book_line(const std::string& line, OrderBookSnapshot& book) {
+    const char* p = line.c_str();
+    for (int i = 0; i < 5; ++i) {
+        if (!parse_int64_field(p, book.asks[i].price)) return false;
+        if (!parse_int64_field(p, book.asks[i].size))  return false;
+        if (!parse_int64_field(p, book.bids[i].price)) return false;
+        if (!parse_int64_field(p, book.bids[i].size))  return false;
+    }
+    return true;
+}
+
+// ---------------- MAIN REPLAY LOOP ----------------
+
+int main(int argc, char* argv[]) {
+    // Standard C++ fast I/O trick: disconnects C++ streams from older C stdio buffers
+    std::ios::sync_with_stdio(false);
+    std::cin.tie(nullptr);
+
+    // You can pass the two CSV paths from the terminal when running the program.
+    // If you don't pass arguments (argc < 3), it falls back to the default paths below.
+    std::string msg_path  = (argc >= 3) ? argv[1] : "data/message_5.csv";
+    std::string book_path = (argc >= 3) ? argv[2] : "data/orderbook_5.csv";
+
+    // Open both CSV files simultaneously so we read row N of both files in lockstep
+    std::ifstream msg_file(msg_path);
+    std::ifstream book_file(book_path);
+
+    if (!msg_file.is_open() || !book_file.is_open()) {
+        std::cerr << "Error: Could not open input CSV files.\n"
+                  << "Usage: " << argv[0] << " <message_5.csv> <orderbook_5.csv>\n";
+        return 1;
+    }
+
+    DayStats stats;
+    Message msg;
+    OrderBookSnapshot book;
+    std::string msg_line, book_line;
+
+    // Tracks the previous tick's timestamp so we can verify time never jumps backward
+    std::chrono::nanoseconds prev_ts{-1};
+
+    // Start a real-world stopwatch to measure how fast our C++ replay loop runs
+    auto wall_start = std::chrono::steady_clock::now();
+
+    // Read one line from BOTH files at the same time until either file hits the end
+    while (std::getline(msg_file, msg_line) && std::getline(book_file, book_line)) {
+        if (msg_line.empty() || book_line.empty()) continue;
+
+        // Parse both lines into our structs; count and skip if a line is broken
+        if (!parse_message_line(msg_line, msg) || !parse_book_line(book_line, book)) {
+            ++stats.parse_errors;
+            continue;
+        }
+
+        ++stats.total_ticks;
+
+        // Check 1: Are timestamps non-decreasing?
+        if (prev_ts.count() >= 0 && msg.timestamp < prev_ts) {
+            ++stats.backward_timestamps;
+        }
+        prev_ts = msg.timestamp;
+
+        // Check 2: Tally event types and total traded shares
+        if (msg.event_type >= 1 && msg.event_type <= 7) {
+            ++stats.event_counts[msg.event_type];
+        }
+        if (msg.event_type == 4 && msg.size > 0) stats.visible_trade_volume += static_cast<uint64_t>(msg.size);
+        if (msg.event_type == 5 && msg.size > 0) stats.hidden_trade_volume  += static_cast<uint64_t>(msg.size);
+
+        // Check 3: Do new limit orders (Type 1) always get strictly increasing order_ids?
+        // (Ignore order_id == 0, which LOBSTER uses for hidden orders)
+        if (msg.event_type == 1 && msg.order_id > 0) {
+            if (msg.order_id <= stats.max_type1_order_id) {
+                ++stats.non_monotonic_type1_ids;
+            } else {
+                stats.max_type1_order_id = msg.order_id;
+            }
+        }
+
+        // Check 4: Inspect Level 1 (Best Bid & Best Ask) and Top-5 depth
+        // Using `const PriceLevel&` avoids making unnecessary copies of the structs.
+        const PriceLevel& best_bid = book.bids[0];
+        const PriceLevel& best_ask = book.asks[0];
+
+        // Skip spread/depth math if either side of Level 1 is empty/dummy
+        if (!best_bid.is_valid() || !best_ask.is_valid()) {
+            ++stats.empty_bbo_ticks;
+            continue;
+        }
+
+        // Spread = Cheapest Seller minus Highest Buyer (should always be positive)
+        int64_t spread = best_ask.price - best_bid.price;
+        if (spread <= 0) {
+            ++stats.crossed_book_ticks;
+            continue;
+        }
+
+        // Accumulate valid spread and share-depth totals
+        ++stats.valid_bbo_ticks;
+        stats.spread_ticks_sum += static_cast<double>(spread);
+        stats.min_spread_ticks = std::min(stats.min_spread_ticks, spread);
+        stats.max_spread_ticks = std::max(stats.max_spread_ticks, spread);
+
+        stats.l1_bid_size_sum += static_cast<uint64_t>(best_bid.size);
+        stats.l1_ask_size_sum += static_cast<uint64_t>(best_ask.size);
+
+        for (int i = 0; i < 5; ++i) {
+            if (book.bids[i].is_valid()) stats.top5_bid_size_sum += static_cast<uint64_t>(book.bids[i].size);
+            if (book.asks[i].is_valid()) stats.top5_ask_size_sum += static_cast<uint64_t>(book.asks[i].size);
+        }
+    }
+
+    // Check 5: Did one file have extra unread lines left over?
+    // If both files matched 1-to-1, both getline calls below will return false.
+    bool msg_extra  = static_cast<bool>(std::getline(msg_file, msg_line));
+    bool book_extra = static_cast<bool>(std::getline(book_file, book_line));
+
+    // Stop the stopwatch and compute throughput (ticks processed per second)
+    auto wall_end = std::chrono::steady_clock::now();
+    double elapsed_sec = std::chrono::duration<double>(wall_end - wall_start).count();
+    double ticks_per_sec = (elapsed_sec > 0.0) ? (stats.total_ticks / elapsed_sec) : 0.0;
+
+    // ---------------- FINAL AVERAGES & CALIBRATION ----------------
+    // Guard every division against dividing by zero just in case the file was empty
+    double avg_spread_ticks = (stats.valid_bbo_ticks > 0)
+        ? (stats.spread_ticks_sum / stats.valid_bbo_ticks) : 0.0;
+    double avg_spread_usd = avg_spread_ticks / TICKS_PER_USD;
+    double avg_spread_inr = avg_spread_usd * USD_TO_INR;
+
+    double avg_l1_bid = (stats.valid_bbo_ticks > 0)
+        ? (static_cast<double>(stats.l1_bid_size_sum) / stats.valid_bbo_ticks) : 0.0;
+    double avg_l1_ask = (stats.valid_bbo_ticks > 0)
+        ? (static_cast<double>(stats.l1_ask_size_sum) / stats.valid_bbo_ticks) : 0.0;
+    double avg_l1_both = 0.5 * (avg_l1_bid + avg_l1_ask);
+
+    double avg_top5_bid = (stats.valid_bbo_ticks > 0)
+        ? (static_cast<double>(stats.top5_bid_size_sum) / stats.valid_bbo_ticks) : 0.0;
+    double avg_top5_ask = (stats.valid_bbo_ticks > 0)
+        ? (static_cast<double>(stats.top5_ask_size_sum) / stats.valid_bbo_ticks) : 0.0;
+
+    // Total market volume = visible trades + hidden trades
+    uint64_t total_traded_vol = stats.visible_trade_volume + stats.hidden_trade_volume;
+
+    // Apply our Method 1 safety rule: 10% of average Level 1 depth, capped at 25 shares (min 1)
+    int64_t suggested_cap = std::min<int64_t>(
+        25,
+        std::max<int64_t>(1, static_cast<int64_t>(avg_l1_both * 0.10))
+    );
+
+    // ---------------- PRINT SUMMARY REPORT ----------------
+    std::cout << "================ MarketPulse Step 3: Full-Day Sanity Report ================\n";
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "Total Ticks Processed : " << stats.total_ticks << "\n";
+    std::cout << "Replay Time           : " << (elapsed_sec * 1000.0) << " ms ("
+              << static_cast<uint64_t>(ticks_per_sec) << " ticks/sec)\n";
+    std::cout << "Row Count Alignment   : " << ((!msg_extra && !book_extra) ? "OK (Exact match)" : "WARNING: Row mismatch!") << "\n";
+    std::cout << "Parse Errors          : " << stats.parse_errors << "\n";
+    std::cout << "Backward Timestamps   : " << stats.backward_timestamps << "\n";
+    std::cout << "Empty Level 1 Ticks   : " << stats.empty_bbo_ticks << "\n";
+    std::cout << "Crossed Book Ticks    : " << stats.crossed_book_ticks << "\n";
+    std::cout << "Type 1 Non-Monotonic  : " << stats.non_monotonic_type1_ids
+              << (stats.non_monotonic_type1_ids == 0 ? " (my_cutoff_id is SAFE)" : " (Use orders_behind set instead)") << "\n";
+
+    std::cout << "\n--- Event Type Breakdown ---\n";
+    std::cout << "Type 1 (New Limit)     : " << stats.event_counts[1] << "\n";
+    std::cout << "Type 2 (Partial Cancel): " << stats.event_counts[2] << "\n";
+    std::cout << "Type 3 (Full Delete)   : " << stats.event_counts[3] << "\n";
+    std::cout << "Type 4 (Visible Trade) : " << stats.event_counts[4]
+              << "  | Volume: " << stats.visible_trade_volume << " shares\n";
+    std::cout << "Type 5 (Hidden Trade)  : " << stats.event_counts[5]
+              << "  | Volume: " << stats.hidden_trade_volume << " shares\n";
+    std::cout << "Type 6 (Cross Trade)   : " << stats.event_counts[6] << "\n";
+    std::cout << "Type 7 (Trading Halt)  : " << stats.event_counts[7] << "\n";
+
+    std::cout << "\n--- Spread & Liquidity Calibration ---\n";
+    std::cout << "Avg Spread            : " << avg_spread_ticks << " ticks ($"
+              << std::setprecision(4) << avg_spread_usd << " | INR "
+              << std::setprecision(2) << avg_spread_inr << ")\n";
+    std::cout << "Min / Max Spread      : " << stats.min_spread_ticks << " / " << stats.max_spread_ticks << " ticks\n";
+    std::cout << "Avg Level 1 Depth     : Bid " << avg_l1_bid << " | Ask " << avg_l1_ask << " shares\n";
+    std::cout << "Avg Top-5 Depth       : Bid " << avg_top5_bid << " | Ask " << avg_top5_ask << " shares\n";
+    std::cout << "Total Daily Volume    : " << total_traded_vol << " shares\n";
+    std::cout << "1% Participation Cap  : " << (total_traded_vol / 100) << " total bot shares/day\n";
+    std::cout << "Suggested Order Cap   : " << suggested_cap << " shares (10% of avg L1, max 25)\n";
+    std::cout << "============================================================================\n";
+
+    return 0;
+}
