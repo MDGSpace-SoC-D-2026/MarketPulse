@@ -4,128 +4,184 @@
 #include "include/strategy.hpp"
 #include "include/types.hpp"
 
+#include <algorithm>
 #include <chrono>
-#include <cstdint>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <string>
 
 int main() {
-    // Paths to our historical AMZN June 21, 2012 LOBSTER files
     const std::string msg_path  = "data/AMZN_2012-06-21_34200000_57600000_message_5.csv";
     const std::string book_path = "data/AMZN_2012-06-21_34200000_57600000_orderbook_5.csv";
 
-    // Open both CSV files before asking the user for input
-    MarketReplay replay(msg_path, book_path);
+    SimConfig config;
+    LobsterReplay replay(msg_path, book_path, config.usd_to_inr);
     if (!replay.is_open()) {
-        std::cerr << "Error: Could not open LOBSTER CSV files in data/\n";
-        return 1; // Non-zero return tells the OS the program exited with an error
+        std::cerr << "ERROR: Could not open LOBSTER data files in data/ folder.\n";
+        return 1;
     }
 
-    SimConfig config; // Starts with Step 4 defaults: Naive mode, FX = 92.84, allow_shorting = true
+    // Peek the first valid BBO to calculate opening AMZN share price in INR
+    Message           peek_msg;
+    OrderBookSnapshot peek_book;
+    double            initial_share_inr = 20778.52;
+    while (replay.next(peek_msg, peek_book)) {
+        if (peek_book.has_valid_bbo()) {
+            initial_share_inr = peek_book.mid_price_ticks() / TICKS_PER_INR;
+            break;
+        }
+    }
+    replay.reset(); // Rewind streams to tick 0 before starting the real replay
 
-    // ---------------- STEP 1: INTERACTIVE USER SETUP (INR) ----------------
-    double  input_cash_inr = 0.0;
-    int64_t input_inv      = 0;
-
-    // Approximate AMZN share price in INR (~$223.81 * 92.84 = ~INR 20,778.52) for auto-sizing
-    constexpr double AMZN_APPROX_PRICE_INR = 223.81 * DEFAULT_USD_TO_INR;
-
-    std::cout << "=== MarketPulse Step 4 Configuration (INR) ===\n";
+    // =========================================================================
+    // Interactive User Configuration (All Amounts in INR)
+    // =========================================================================
     std::cout << std::fixed << std::setprecision(2);
-    std::cout << "Note: 1 AMZN share costs ~INR " << AMZN_APPROX_PRICE_INR
+    std::cout << "=== MarketPulse Step 4 Configuration (INR) ===\n";
+    std::cout << "Note: 1 AMZN share costs ~INR " << initial_share_inr
               << " (@ 1 USD = INR " << config.usd_to_inr << ")\n";
+
+    // Prompt 1: Starting Cash
     std::cout << "Enter starting cash in INR (e.g. 50000 or 1000000): ";
-
-    // Validate that the user typed a positive number
-    if (!(std::cin >> input_cash_inr) || input_cash_inr <= 0.0) {
-        std::cerr << "Invalid cash amount. Must be greater than 0.\n";
+    if (!(std::cin >> config.starting_cash_inr) || config.starting_cash_inr <= 0.0) {
+        std::cerr << "Invalid starting cash. Exiting.\n";
         return 1;
     }
-    config.starting_cash_inr = input_cash_inr;
 
-    if (config.starting_cash_inr < AMZN_APPROX_PRICE_INR) {
-        std::cout << "Warning: Starting cash is less than 1 AMZN share (~INR "
-                  << AMZN_APPROX_PRICE_INR << "), so 0 orders will be affordable.\n";
+    // Auto-size max inventory with a 10% price-swing safety buffer
+    int64_t auto_max_inv = std::max<int64_t>(
+        1, static_cast<int64_t>((config.starting_cash_inr * 0.90) / initial_share_inr));
+
+    // Prompt 2: Max Inventory Cap
+    int64_t user_max_inv = 0;
+    std::cout << "Enter max inventory shares (or 0 to auto-set to " << auto_max_inv << " shares): ";
+    if (!(std::cin >> user_max_inv) || user_max_inv <= 0) {
+        config.max_inventory = auto_max_inv;
+    } else {
+        config.max_inventory = user_max_inv;
     }
 
-    // Auto-calculate a safe max_inventory using 90% of cash (leaving a 10% cushion for price swings)
-    int64_t auto_inv = static_cast<int64_t>((config.starting_cash_inr * 0.90) / AMZN_APPROX_PRICE_INR);
-    if (auto_inv < 1) auto_inv = 1;
-
-    std::cout << "Enter max inventory shares (or 0 to auto-set to " << auto_inv << " shares): ";
-    if (!(std::cin >> input_inv) || input_inv < 0) {
-        std::cerr << "Invalid inventory limit.\n";
-        return 1;
+    // Prompt 3: Minimum Profit Floor per Share
+    double min_profit_inr = 0.0;
+    std::cout << "Enter minimum profit per share in INR (e.g. 1.0 or 5.0; 0 to disable): ";
+    if (!(std::cin >> min_profit_inr) || min_profit_inr < 0.0) {
+        min_profit_inr = 0.0;
     }
-    // Ternary operator: if user typed 0, use auto_inv; otherwise use what they typed
-    config.max_inventory = (input_inv == 0) ? auto_inv : input_inv;
+    config.min_profit_ticks = static_cast<int64_t>(std::llround(min_profit_inr * TICKS_PER_INR));
 
-    std::cout << "\nRunning simulation...\n";
-
-    // Speed optimization: now that interactive input is done, decouple C++ I/O from slow C I/O
-    std::ios::sync_with_stdio(false);
-    std::cin.tie(nullptr);
-
-    // ---------------- STEP 2: INITIALIZE ENGINE MODULES ----------------
-    SimpleMarketMaker strategy(config);               // The brain
-    ExecutionEngine   engine(config);                 // The simulated exchange
-    Portfolio         portfolio(config.starting_cash_inr); // The INR accountant
+   
+    // =========================================================================
+    // Initialize Modular Engine Components
+    // =========================================================================
+    Portfolio         portfolio(config);
+    ExecutionEngine   engine(config);
+    SimpleMarketMaker strategy(config);
 
     Message           msg;
     OrderBookSnapshot book;
-    OrderBookSnapshot last_valid_book; // Saved so we can value final inventory at market close
+    OrderBookSnapshot last_valid_book;
 
-    uint64_t total_ticks         = 0;
+    uint64_t tick_count          = 0;
     uint64_t total_market_volume = 0;
 
-    // Start a real-world stopwatch to measure how fast our C++ engine runs
-    auto wall_start = std::chrono::steady_clock::now();
+    // PnL X-Ray diagnostic counters (Spread Capture vs. Adverse Selection)
+    uint64_t trade_fills        = 0;
+    uint64_t non_trade_fills    = 0;
+    double   spread_capture_inr = 0.0;
+    double   buy_value_inr      = 0.0;
+    uint64_t buy_shares         = 0;
+    double   sell_value_inr     = 0.0;
+    uint64_t sell_shares        = 0;
 
-    // ---------------- STEP 3: MAIN TICK-BY-TICK SIMULATION LOOP ----------------
+    std::cout << "\nRunning simulation...\n";
+    auto start_time = std::chrono::steady_clock::now();
+
+    // =========================================================================
+    // Main Tick-by-Tick Replay Loop (Strict No-Lookahead Order)
+    // =========================================================================
     while (replay.next(msg, book)) {
-        ++total_ticks;
+        ++tick_count;
 
-        // Count real market traded shares (event 4 = visible trade, event 5 = hidden trade)
-        // so we can calculate our bot's Market Participation % at the end.
-        if (msg.event_type == 4 || msg.event_type == 5) {
-            if (msg.size > 0) total_market_volume += static_cast<uint64_t>(msg.size);
+        // Track total real visible volume traded on NASDAQ AMZN (Event 4)
+        if (msg.event_type == 4) {
+            total_market_volume += static_cast<uint64_t>(msg.size);
         }
+
+        // Preserve PRE-trade book for accurate half-spread X-Ray measurement
+        OrderBookSnapshot prev_book = last_valid_book;
         if (book.has_valid_bbo()) {
             last_valid_book = book;
         }
 
-        // ORDER MATTERS (Prevents Lookahead Bias!):
-        // We MUST check fills FIRST (step A) before letting the bot place new orders (step C).
-        // Otherwise, the bot would peek at a trade that already happened and pretend it had
-        // an order sitting there beforehand!
-
-        // (A) Check if this new market tick filled orders our bot placed on EARLIER ticks
+        // (A) Match fills on orders placed on EARLIER ticks BEFORE strategy reacts
         auto fills = engine.on_market_tick(msg, book);
         for (const auto& fill : fills) {
             portfolio.on_fill(fill);
+
+            if (msg.event_type == 4) ++trade_fills;
+            else ++non_trade_fills;
+
+            double fill_px_inr = static_cast<double>(fill.price) / TICKS_PER_INR;
+            if (prev_book.has_valid_bbo()) {
+                double pre_mid_inr = prev_book.mid_price_ticks() / TICKS_PER_INR;
+                double edge_inr    = (fill.side == Side::BUY)
+                    ? (pre_mid_inr - fill_px_inr)
+                    : (fill_px_inr - pre_mid_inr);
+                spread_capture_inr += edge_inr * static_cast<double>(fill.size);
+            }
+
+            if (fill.side == Side::BUY) {
+                buy_value_inr += fill_px_inr * static_cast<double>(fill.size);
+                buy_shares    += static_cast<uint64_t>(fill.size);
+            } else {
+                sell_value_inr += fill_px_inr * static_cast<double>(fill.size);
+                sell_shares    += static_cast<uint64_t>(fill.size);
+            }
         }
 
-        // (B) Recalculate live INR equity & check if Max Drawdown hit a new worst point
-        portfolio.mark_to_market(book);
+        // (B) Update live Mark-to-Market equity & drawdown
+        if (book.has_valid_bbo()) {
+            portfolio.update_mtm(book);
 
-        // (C) Ask the Strategy for new PLACE / CANCEL commands based on updated book & collateral
-        double free_collateral = book.has_valid_bbo() ? portfolio.free_collateral_ticks(book) : 0.0;
-        auto requests = strategy.on_market_data(
-            msg, book, portfolio.inventory(), free_collateral,
-            engine.active_bid(), engine.active_ask()
-        );
+            // (C) Let strategy observe updated state and emit new quote instructions
+            double free_collateral = portfolio.free_collateral_ticks(book);
+            auto   requests        = strategy.on_market_data(
+                msg,
+                book,
+                portfolio.inventory(),
+                free_collateral,
+                engine.active_bid(),
+                engine.active_ask(),
+                portfolio.avg_entry_price_ticks()
+            );
 
-        // (D) Send the Strategy's commands to the ExecutionEngine for FUTURE ticks
-        engine.process_requests(requests, portfolio.inventory());
+            // (D) Apply new orders/cancels to shadow slots for FUTURE ticks
+            engine.apply_requests(requests, book);
+        }
     }
 
-    // Stop the stopwatch and compute runtime in milliseconds
-    auto wall_end = std::chrono::steady_clock::now();
-    double elapsed_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
+    auto end_time   = std::chrono::steady_clock::now();
+    double elapsed_ms = std::chrono::duration<double, std::milli>(end_time - start_time).count();
 
-    // ---------------- STEP 4: PRINT FINAL INR SCORECARD ----------------
-    std::cout << "Replayed " << total_ticks << " ticks in " << elapsed_ms << " ms.\n\n";
+    std::cout << "Replayed " << tick_count << " ticks in " << elapsed_ms << " ms.\n";
+
+    // Print main scorecard
     portfolio.print_summary(last_valid_book, total_market_volume, config);
+
+    // Print PnL X-Ray Diagnostic
+    double net_pnl_inr       = portfolio.total_pnl_inr(last_valid_book);
+    double drift_adverse_inr = net_pnl_inr - spread_capture_inr;
+    double avg_buy           = (buy_shares  > 0) ? (buy_value_inr  / static_cast<double>(buy_shares))  : 0.0;
+    double avg_sell          = (sell_shares > 0) ? (sell_value_inr / static_cast<double>(sell_shares)) : 0.0;
+
+    std::cout << "\n--- PnL X-Ray Diagnostic ---\n";
+    std::cout << "Fills on Trade Ticks   : " << trade_fills
+              << " | Non-Trade (Crossed): " << non_trade_fills << "\n";
+    std::cout << "Avg Buy Price          : INR " << avg_buy
+              << " | Avg Sell Price: INR " << avg_sell << "\n";
+    std::cout << "Spread Capture PnL     : INR " << spread_capture_inr << "\n";
+    std::cout << "Adverse Selection/Drift: INR " << drift_adverse_inr << "\n";
+
     return 0;
 }
